@@ -49,8 +49,9 @@ static struct inode *simplefs_iget(struct super_block *sb, unsigned long ino)
 		inode->i_mapping->a_ops = &simplefs_aops;
 		set_nlink(inode, 1);
 		inode->i_size    = (loff_t)sbi->files[idx].nsect *
-				   SIMPLEFS_SECTOR;
-		inode->i_blocks  = sbi->files[idx].nsect;
+				   sbi->sector_size;
+		inode->i_blocks  = (blkcnt_t)sbi->files[idx].nsect *
+				   (sbi->sector_size >> 9);
 	}
 
 	unlock_new_inode(inode);
@@ -77,9 +78,16 @@ static int simplefs_readdir(struct file *file, struct dir_context *ctx)
 	struct inode *inode = file_inode(file);
 	struct simplefs_sb_info *sbi = inode->i_sb->s_fs_info;
 	unsigned int idx;
+	int ret = 0;
+
+	down_read(&sbi->op_sem);
+	if (sbi->erased) {
+		ret = -EIO;
+		goto out;
+	}
 
 	if (!dir_emit_dots(file, ctx))
-		return 0;
+		goto out;
 
 	idx = ctx->pos - 2;
 	while (idx < sbi->file_count) {
@@ -92,7 +100,9 @@ static int simplefs_readdir(struct file *file, struct dir_context *ctx)
 		ctx->pos++;
 		idx++;
 	}
-	return 0;
+out:
+	up_read(&sbi->op_sem);
+	return ret;
 }
 
 static struct dentry *simplefs_lookup(struct inode *dir,
@@ -103,9 +113,16 @@ static struct dentry *simplefs_lookup(struct inode *dir,
 	struct simplefs_sb_info *sbi = sb->s_fs_info;
 	struct inode *inode = NULL;
 	unsigned int i;
+	int ret = 0;
 
 	if (dentry->d_name.len > sbi->name_max)
 		return ERR_PTR(-ENAMETOOLONG);
+
+	down_read(&sbi->op_sem);
+	if (sbi->erased) {
+		ret = -EIO;
+		goto out;
+	}
 
 	for (i = 0; i < sbi->file_count; i++) {
 		size_t nlen = strnlen(sbi->files[i].name, sbi->name_max);
@@ -113,11 +130,17 @@ static struct dentry *simplefs_lookup(struct inode *dir,
 		if (nlen == dentry->d_name.len &&
 		    !memcmp(sbi->files[i].name, dentry->d_name.name, nlen)) {
 			inode = simplefs_make_file_inode(sb, i);
-			if (IS_ERR(inode))
-				return ERR_CAST(inode);
+			if (IS_ERR(inode)) {
+				ret = PTR_ERR(inode);
+				inode = NULL;
+			}
 			break;
 		}
 	}
+out:
+	up_read(&sbi->op_sem);
+	if (ret)
+		return ERR_PTR(ret);
 	return d_splice_alias(inode, dentry);
 }
 

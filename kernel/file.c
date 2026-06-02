@@ -40,6 +40,53 @@ static int simplefs_get_block(struct inode *inode, sector_t iblock,
 	return 0;
 }
 
+static ssize_t simplefs_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct super_block *sb = file_inode(iocb->ki_filp)->i_sb;
+	struct simplefs_sb_info *sbi = sb->s_fs_info;
+	ssize_t ret;
+
+	down_read(&sbi->op_sem);
+	if (sbi->erased)
+		ret = -EIO;
+	else
+		ret = generic_file_read_iter(iocb, to);
+	up_read(&sbi->op_sem);
+	return ret;
+}
+
+static ssize_t simplefs_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct super_block *sb = file_inode(iocb->ki_filp)->i_sb;
+	struct simplefs_sb_info *sbi = sb->s_fs_info;
+	ssize_t ret;
+
+	down_read(&sbi->op_sem);
+	if (sbi->erased)
+		ret = -EIO;
+	else
+		ret = generic_file_write_iter(iocb, from);
+	up_read(&sbi->op_sem);
+	return ret;
+}
+
+static int simplefs_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	struct simplefs_sb_info *sbi = sb->s_fs_info;
+	int ret;
+
+	down_read(&sbi->op_sem);
+	if (sbi->erased)
+		ret = -EIO;
+	else if ((vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_WRITE))
+		ret = -EOPNOTSUPP;
+	else
+		ret = generic_file_mmap(file, vma);
+	up_read(&sbi->op_sem);
+	return ret;
+}
+
 static int simplefs_read_folio(struct file *file, struct folio *folio)
 {
 	return block_read_full_folio(folio, simplefs_get_block);
@@ -113,51 +160,94 @@ static int simplefs_find_by_name(struct simplefs_sb_info *sbi,
 	return -ENOENT;
 }
 
-static void simplefs_drop_file_page_caches(struct super_block *sb)
+static int simplefs_drop_file_page_caches(struct super_block *sb)
 {
 	struct simplefs_sb_info *sbi = sb->s_fs_info;
 	unsigned int i;
+	int ret = 0;
 
 	for (i = 0; i < sbi->file_count; i++) {
 		struct inode *inode = ilookup(sb, (unsigned long)i + 2);
+		int err;
 
 		if (!inode)
 			continue;
-		invalidate_mapping_pages(inode->i_mapping, 0, -1);
+		err = filemap_write_and_wait(inode->i_mapping);
+		if (err && !ret)
+			ret = err;
+		truncate_inode_pages(inode->i_mapping, 0);
 		iput(inode);
 	}
+	return ret;
+}
+
+static int simplefs_sync_filesystem(struct super_block *sb)
+{
+	int ret;
+
+	down_read(&sb->s_umount);
+	ret = sync_filesystem(sb);
+	up_read(&sb->s_umount);
+	return ret;
 }
 
 static long simplefs_ioc_zero_all(struct super_block *sb)
 {
+	struct simplefs_sb_info *sbi = sb->s_fs_info;
 	int ret;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 
-	ret = sync_filesystem(sb);
+	down_write(&sbi->op_sem);
+	if (sbi->erased) {
+		ret = -EIO;
+		goto out;
+	}
+
+	ret = simplefs_sync_filesystem(sb);
 	if (ret)
-		return ret;
+		goto out;
 	ret = simplefs_zero_all_files(sb);
 	if (ret)
-		return ret;
-	simplefs_drop_file_page_caches(sb);
+		goto out;
+	ret = simplefs_drop_file_page_caches(sb);
+	if (ret)
+		goto out;
 	invalidate_bdev(sb->s_bdev);
-	return 0;
+out:
+	up_write(&sbi->op_sem);
+	return ret;
 }
 
 static long simplefs_ioc_erase(struct super_block *sb)
 {
+	struct simplefs_sb_info *sbi = sb->s_fs_info;
 	int ret;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 
-	ret = sync_filesystem(sb);
+	down_write(&sbi->op_sem);
+	if (sbi->erased) {
+		ret = -EIO;
+		goto out;
+	}
+
+	ret = simplefs_sync_filesystem(sb);
 	if (ret)
-		return ret;
+		goto out;
+	ret = simplefs_erase_device(sb);
+	if (ret)
+		goto out;
+	ret = simplefs_drop_file_page_caches(sb);
+	if (ret)
+		goto out;
 	invalidate_bdev(sb->s_bdev);
-	return simplefs_erase_device(sb);
+	sbi->erased = true;
+out:
+	up_write(&sbi->op_sem);
+	return ret;
 }
 
 static long simplefs_ioc_get_hashes(struct super_block *sb,
@@ -174,9 +264,15 @@ static long simplefs_ioc_get_hashes(struct super_block *sb,
 	if (copy_from_user(&req, argp, sizeof(req)))
 		return -EFAULT;
 
-	ret = sync_filesystem(sb);
+	down_write(&sbi->op_sem);
+	if (sbi->erased) {
+		ret = -EIO;
+		goto out_unlock;
+	}
+
+	ret = simplefs_sync_filesystem(sb);
 	if (ret)
-		return ret;
+		goto out_unlock;
 
 	user_entries = (struct simplefs_hash_entry __user *)
 			(uintptr_t)req.entries_ptr;
@@ -184,17 +280,19 @@ static long simplefs_ioc_get_hashes(struct super_block *sb,
 
 	if (n) {
 		if (!user_entries)
-			return -EFAULT;
+			goto efault_unlock;
 		ent = kzalloc(sizeof(*ent), GFP_KERNEL);
-		if (!ent)
-			return -ENOMEM;
+		if (!ent) {
+			ret = -ENOMEM;
+			goto out_unlock;
+		}
 		for (i = 0; i < n; i++) {
 			u32 crc;
 
 			ret = simplefs_compute_file_crc(sb, i, &crc);
 			if (ret) {
 				kfree(ent);
-				return ret;
+				goto out_unlock;
 			}
 			memset(ent, 0, sizeof(*ent));
 			strscpy(ent->name, sbi->files[i].name,
@@ -203,16 +301,25 @@ static long simplefs_ioc_get_hashes(struct super_block *sb,
 			if (copy_to_user(&user_entries[i], ent,
 					 sizeof(*ent))) {
 				kfree(ent);
-				return -EFAULT;
+				goto efault_unlock;
 			}
 		}
 		kfree(ent);
 	}
 
 	req.count = sbi->file_count;
-	if (copy_to_user(argp, &req, sizeof(req)))
-		return -EFAULT;
-	return 0;
+	if (copy_to_user(argp, &req, sizeof(req))) {
+		ret = -EFAULT;
+		goto out_unlock;
+	}
+	ret = 0;
+	goto out_unlock;
+
+efault_unlock:
+	ret = -EFAULT;
+out_unlock:
+	up_write(&sbi->op_sem);
+	return ret;
 }
 
 static long simplefs_ioc_get_mapping(struct super_block *sb,
@@ -227,17 +334,25 @@ static long simplefs_ioc_get_mapping(struct super_block *sb,
 		return -EFAULT;
 	req.name[SIMPLEFS_NAME_MAX_CAP - 1] = '\0';
 
+	down_read(&sbi->op_sem);
+	if (sbi->erased) {
+		ret = -EIO;
+		goto out_unlock;
+	}
+
 	ret = simplefs_find_by_name(sbi, req.name, &idx);
 	if (ret)
-		return ret;
+		goto out_unlock;
 
 	req.start_sector = sbi->files[idx].start;
 	req.nsectors     = sbi->files[idx].nsect;
-	req._pad         = 0;
+	req.sector_size  = sbi->sector_size;
 
 	if (copy_to_user(argp, &req, sizeof(req)))
-		return -EFAULT;
-	return 0;
+		ret = -EFAULT;
+out_unlock:
+	up_read(&sbi->op_sem);
+	return ret;
 }
 
 long simplefs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
@@ -266,9 +381,9 @@ long simplefs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 const struct file_operations simplefs_file_ops = {
 	.owner          = THIS_MODULE,
 	.llseek         = generic_file_llseek,
-	.read_iter      = generic_file_read_iter,
-	.write_iter     = generic_file_write_iter,
-	.mmap           = generic_file_mmap,
+	.read_iter      = simplefs_read_iter,
+	.write_iter     = simplefs_write_iter,
+	.mmap           = simplefs_mmap,
 	.fsync          = generic_file_fsync,
 	.splice_read    = filemap_splice_read,
 	.splice_write   = iter_file_splice_write,

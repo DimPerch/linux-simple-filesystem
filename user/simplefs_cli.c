@@ -123,7 +123,7 @@ static int cmd_mapping(int fd, const char *name)
 	       name,
 	       (unsigned long long)req.start_sector,
 	       req.nsectors,
-	       (unsigned long long)req.nsectors * SIMPLEFS_SECTOR);
+	       (unsigned long long)req.nsectors * req.sector_size);
 	return 0;
 }
 

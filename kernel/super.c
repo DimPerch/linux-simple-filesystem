@@ -56,26 +56,57 @@ u32 simplefs_compute_crc(const struct simplefs_sb_disk *sb)
 			offsetof(struct simplefs_sb_disk, checksum));
 }
 
-bool simplefs_validate_sb(const struct simplefs_sb_disk *sb)
+bool simplefs_validate_sb(const struct simplefs_sb_disk *sb, u32 sector_size)
 {
 	if (le32_to_cpu(sb->magic) != SIMPLEFS_MAGIC)
 		return false;
 	if (le32_to_cpu(sb->version) != SIMPLEFS_VERSION)
 		return false;
-	if (le32_to_cpu(sb->sector_size) != SIMPLEFS_SECTOR)
+	if (le32_to_cpu(sb->sector_size) != sector_size)
 		return false;
 	if (le32_to_cpu(sb->checksum) != simplefs_compute_crc(sb))
 		return false;
 	return true;
 }
 
+enum simplefs_sb_state {
+	SIMPLEFS_SB_BLANK,
+	SIMPLEFS_SB_VALID,
+	SIMPLEFS_SB_CORRUPT,
+};
+
+static bool simplefs_block_is_zero(const void *data, size_t len)
+{
+	const u8 *p = data;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		if (p[i])
+			return false;
+	}
+	return true;
+}
+
+static enum simplefs_sb_state simplefs_classify_sb(const void *data,
+						   size_t len,
+						   u32 sector_size)
+{
+	const struct simplefs_sb_disk *disk_sb = data;
+
+	if (simplefs_block_is_zero(data, len))
+		return SIMPLEFS_SB_BLANK;
+	if (simplefs_validate_sb(disk_sb, sector_size))
+		return SIMPLEFS_SB_VALID;
+	return SIMPLEFS_SB_CORRUPT;
+}
+
 static void simplefs_fill_disk_sb(struct simplefs_sb_disk *disk_sb,
 				  const struct simplefs_sb_info *sbi)
 {
-	memset(disk_sb, 0, SIMPLEFS_SECTOR);
+	memset(disk_sb, 0, sizeof(*disk_sb));
 	disk_sb->magic             = cpu_to_le32(SIMPLEFS_MAGIC);
 	disk_sb->version           = cpu_to_le32(SIMPLEFS_VERSION);
-	disk_sb->sector_size       = cpu_to_le32(SIMPLEFS_SECTOR);
+	disk_sb->sector_size       = cpu_to_le32(sbi->sector_size);
 	disk_sb->sb_first          = cpu_to_le32(sbi->sb_first);
 	disk_sb->sb_second         = cpu_to_le32(sbi->sb_second);
 	disk_sb->file_size_sectors = cpu_to_le32(sbi->file_size_sectors);
@@ -85,19 +116,20 @@ static void simplefs_fill_disk_sb(struct simplefs_sb_disk *disk_sb,
 	disk_sb->checksum          = cpu_to_le32(simplefs_compute_crc(disk_sb));
 }
 
-static int simplefs_write_sector(struct super_block *sb, sector_t sector,
-				 const void *data)
+static int simplefs_write_block(struct super_block *sb, sector_t block,
+				const void *data)
 {
+	struct simplefs_sb_info *sbi = sb->s_fs_info;
 	struct buffer_head *bh;
 
-	bh = sb_bread(sb, sector);
+	bh = sb_bread(sb, block);
 	if (!bh) {
-		pr_err("failed to read sector %llu for write\n",
-		       (unsigned long long)sector);
+		pr_err("failed to read block %llu for write\n",
+		       (unsigned long long)block);
 		return -EIO;
 	}
 	lock_buffer(bh);
-	memcpy(bh->b_data, data, SIMPLEFS_SECTOR);
+	memcpy(bh->b_data, data, sbi->sector_size);
 	set_buffer_uptodate(bh);
 	mark_buffer_dirty(bh);
 	unlock_buffer(bh);
@@ -112,16 +144,16 @@ int simplefs_write_superblocks(struct super_block *sb)
 	struct simplefs_sb_disk *disk_sb;
 	int ret;
 
-	disk_sb = kzalloc(SIMPLEFS_SECTOR, GFP_KERNEL);
+	disk_sb = kzalloc(sbi->sector_size, GFP_KERNEL);
 	if (!disk_sb)
 		return -ENOMEM;
 
 	simplefs_fill_disk_sb(disk_sb, sbi);
 
-	ret = simplefs_write_sector(sb, sbi->sb_first, disk_sb);
+	ret = simplefs_write_block(sb, sbi->sb_first, disk_sb);
 	if (ret)
 		goto out;
-	ret = simplefs_write_sector(sb, sbi->sb_second, disk_sb);
+	ret = simplefs_write_block(sb, sbi->sb_second, disk_sb);
 out:
 	kfree(disk_sb);
 	return ret;
@@ -130,26 +162,26 @@ out:
 int simplefs_zero_all_files(struct super_block *sb)
 {
 	struct simplefs_sb_info *sbi = sb->s_fs_info;
-	void *zero;
 	unsigned int i;
-	u32 j;
 	int ret = 0;
 
-	zero = kzalloc(SIMPLEFS_SECTOR, GFP_KERNEL);
-	if (!zero)
-		return -ENOMEM;
+	i = 0;
+	while (i < sbi->file_count) {
+		sector_t start = sbi->files[i].start;
+		sector_t len = sbi->files[i].nsect;
 
-	for (i = 0; i < sbi->file_count; i++) {
-		for (j = 0; j < sbi->files[i].nsect; j++) {
-			ret = simplefs_write_sector(sb,
-				sbi->files[i].start + j, zero);
-			if (ret)
-				goto out;
+		i++;
+		while (i < sbi->file_count &&
+		       sbi->files[i].start == start + len) {
+			len += sbi->files[i].nsect;
+			i++;
 		}
+
+		ret = sb_issue_zeroout(sb, start, len, GFP_KERNEL);
+		if (ret)
+			return ret;
 	}
-out:
-	kfree(zero);
-	return ret;
+	return 0;
 }
 
 int simplefs_erase_device(struct super_block *sb)
@@ -158,17 +190,17 @@ int simplefs_erase_device(struct super_block *sb)
 	void *zero;
 	int ret;
 
-	zero = kzalloc(SIMPLEFS_SECTOR, GFP_KERNEL);
+	zero = kzalloc(sbi->sector_size, GFP_KERNEL);
 	if (!zero)
 		return -ENOMEM;
 
 	ret = simplefs_zero_all_files(sb);
 	if (ret)
 		goto out;
-	ret = simplefs_write_sector(sb, sbi->sb_first, zero);
+	ret = simplefs_write_block(sb, sbi->sb_first, zero);
 	if (ret)
 		goto out;
-	ret = simplefs_write_sector(sb, sbi->sb_second, zero);
+	ret = simplefs_write_block(sb, sbi->sb_second, zero);
 out:
 	kfree(zero);
 	return ret;
@@ -225,6 +257,17 @@ out:
 /* File layout builder                                                */
 /* ------------------------------------------------------------------ */
 
+static unsigned int simplefs_decimal_digits(unsigned int value)
+{
+	unsigned int digits = 1;
+
+	while (value >= 10) {
+		value /= 10;
+		digits++;
+	}
+	return digits;
+}
+
 static int simplefs_build_file_layout(struct simplefs_sb_info *sbi)
 {
 	sector_t total = sbi->total_sectors;
@@ -232,7 +275,8 @@ static int simplefs_build_file_layout(struct simplefs_sb_info *sbi)
 	u32 max_files;
 	sector_t s = 0;
 	unsigned int idx = 0;
-	unsigned int name_len = sbi->name_max;
+	unsigned int i;
+	unsigned int required_len;
 
 	if (M == 0)
 		return -EINVAL;
@@ -259,8 +303,6 @@ static int simplefs_build_file_layout(struct simplefs_sb_info *sbi)
 
 		sbi->files[idx].start = s;
 		sbi->files[idx].nsect = M;
-		snprintf(sbi->files[idx].name, name_len + 1,
-			 "file_%04u", idx);
 		idx++;
 		s += M;
 	}
@@ -272,6 +314,22 @@ static int simplefs_build_file_layout(struct simplefs_sb_info *sbi)
 		pr_err("device too small to host any file slot\n");
 		return -ENOSPC;
 	}
+
+	required_len = strlen("file_") +
+		       max_t(unsigned int, 4,
+			     simplefs_decimal_digits(idx - 1));
+	if (required_len > sbi->name_max) {
+		kvfree(sbi->files);
+		sbi->files = NULL;
+		sbi->file_count = 0;
+		pr_err("name_max=%u cannot represent file_%04u without truncation\n",
+		       sbi->name_max, idx - 1);
+		return -ENAMETOOLONG;
+	}
+
+	for (i = 0; i < idx; i++)
+		snprintf(sbi->files[i].name, sizeof(sbi->files[i].name),
+			 "file_%04u", i);
 	return 0;
 }
 
@@ -306,8 +364,12 @@ static int simplefs_fill_super(struct super_block *sb, void *data, int silent)
 	struct simplefs_sb_info *sbi;
 	struct buffer_head *bh;
 	struct simplefs_sb_disk *disk_sb;
-	bool sb1_ok = false, sb2_ok = false;
+	struct simplefs_sb_disk *valid_disk;
+	enum simplefs_sb_state sb1_state = SIMPLEFS_SB_CORRUPT;
+	enum simplefs_sb_state sb2_state = SIMPLEFS_SB_CORRUPT;
 	sector_t total_sectors;
+	u64 device_bytes;
+	u32 sector_size;
 	struct inode *root;
 	int ret;
 
@@ -315,8 +377,11 @@ static int simplefs_fill_super(struct super_block *sb, void *data, int silent)
 	if (ret)
 		return ret;
 
-	if (!sb_set_blocksize(sb, SIMPLEFS_SECTOR)) {
-		pr_err("failed to set block size to %u\n", SIMPLEFS_SECTOR);
+	sector_size = bdev_logical_block_size(sb->s_bdev);
+	if (sector_size < SIMPLEFS_SECTOR)
+		sector_size = SIMPLEFS_SECTOR;
+	if (!sb_set_blocksize(sb, sector_size)) {
+		pr_err("failed to set block size to %u\n", sector_size);
 		return -EINVAL;
 	}
 
@@ -325,7 +390,13 @@ static int simplefs_fill_super(struct super_block *sb, void *data, int silent)
 	sb->s_maxbytes  = MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
 
-	total_sectors = bdev_nr_sectors(sb->s_bdev);
+	device_bytes = (u64)bdev_nr_sectors(sb->s_bdev) << SECTOR_SHIFT;
+	if (!device_bytes || do_div(device_bytes, sector_size)) {
+		pr_err("device size is not aligned to sector_size=%u\n",
+		       sector_size);
+		return -EINVAL;
+	}
+	total_sectors = device_bytes;
 	if (total_sectors < 4) {
 		pr_err("device too small (%llu sectors)\n",
 		       (unsigned long long)total_sectors);
@@ -346,70 +417,99 @@ static int simplefs_fill_super(struct super_block *sb, void *data, int silent)
 	sbi->sb_second         = param_sb_second;
 	sbi->name_max          = param_name_max;
 	sbi->file_size_sectors = param_file_size_sectors;
+	sbi->sector_size       = sector_size;
 	sbi->total_sectors     = total_sectors;
+	init_rwsem(&sbi->op_sem);
 	sb->s_fs_info          = sbi;
+
+	valid_disk = kzalloc(sizeof(*valid_disk), GFP_KERNEL);
+	if (!valid_disk) {
+		ret = -ENOMEM;
+		goto out_free_sbi;
+	}
 
 	bh = sb_bread(sb, sbi->sb_first);
 	if (bh) {
-		disk_sb = (struct simplefs_sb_disk *)bh->b_data;
-		sb1_ok  = simplefs_validate_sb(disk_sb);
+		sb1_state = simplefs_classify_sb(bh->b_data, sbi->sector_size,
+						 sbi->sector_size);
+		if (sb1_state == SIMPLEFS_SB_VALID)
+			memcpy(valid_disk, bh->b_data, sizeof(*valid_disk));
 		brelse(bh);
 	}
 	bh = sb_bread(sb, sbi->sb_second);
 	if (bh) {
-		disk_sb = (struct simplefs_sb_disk *)bh->b_data;
-		sb2_ok  = simplefs_validate_sb(disk_sb);
+		sb2_state = simplefs_classify_sb(bh->b_data, sbi->sector_size,
+						 sbi->sector_size);
+		if (sb1_state != SIMPLEFS_SB_VALID &&
+		    sb2_state == SIMPLEFS_SB_VALID)
+			memcpy(valid_disk, bh->b_data, sizeof(*valid_disk));
 		brelse(bh);
 	}
 
-	if (!sb1_ok && !sb2_ok) {
-		pr_info("no valid superblock at sectors %u/%u; formatting\n",
+	if (sb1_state == SIMPLEFS_SB_BLANK &&
+	    sb2_state == SIMPLEFS_SB_BLANK) {
+		pr_info("blank superblocks at sectors %u/%u; formatting\n",
 			sbi->sb_first, sbi->sb_second);
 		ret = simplefs_build_file_layout(sbi);
 		if (ret)
-			goto out_free_sbi;
+			goto out_free_disk;
 		ret = simplefs_write_superblocks(sb);
 		if (ret)
 			goto out_free_files;
+	} else if (sb1_state != SIMPLEFS_SB_VALID &&
+		   sb2_state != SIMPLEFS_SB_VALID) {
+		pr_err("both superblock copies are corrupted; refusing to format\n");
+		ret = -EUCLEAN;
+		goto out_free_disk;
 	} else {
-		sector_t valid_sec = sb1_ok ? sbi->sb_first : sbi->sb_second;
-
-		bh = sb_bread(sb, valid_sec);
-		if (!bh) {
-			ret = -EIO;
-			goto out_free_sbi;
-		}
-		disk_sb = (struct simplefs_sb_disk *)bh->b_data;
+		disk_sb = valid_disk;
 
 		if (le32_to_cpu(disk_sb->sb_first) != sbi->sb_first ||
 		    le32_to_cpu(disk_sb->sb_second) != sbi->sb_second ||
 		    le32_to_cpu(disk_sb->file_size_sectors) !=
 				sbi->file_size_sectors ||
-		    le32_to_cpu(disk_sb->name_max) != sbi->name_max) {
-			pr_err("on-disk superblock does not match module params (sb_first=%u/%u sb_second=%u/%u M=%u/%u name_max=%u/%u)\n",
+		    le32_to_cpu(disk_sb->name_max) != sbi->name_max ||
+		    le32_to_cpu(disk_sb->sector_size) != sbi->sector_size) {
+			pr_err("on-disk superblock does not match module params (sb_first=%u/%u sb_second=%u/%u M=%u/%u name_max=%u/%u sector_size=%u/%u)\n",
 			       le32_to_cpu(disk_sb->sb_first), sbi->sb_first,
 			       le32_to_cpu(disk_sb->sb_second), sbi->sb_second,
 			       le32_to_cpu(disk_sb->file_size_sectors),
 			       sbi->file_size_sectors,
-			       le32_to_cpu(disk_sb->name_max), sbi->name_max);
-			brelse(bh);
+			       le32_to_cpu(disk_sb->name_max), sbi->name_max,
+			       le32_to_cpu(disk_sb->sector_size),
+			       sbi->sector_size);
 			ret = -EINVAL;
-			goto out_free_sbi;
+			goto out_free_disk;
 		}
-		brelse(bh);
 
 		ret = simplefs_build_file_layout(sbi);
 		if (ret)
-			goto out_free_sbi;
+			goto out_free_disk;
 
-		if (!sb1_ok || !sb2_ok) {
+		if (le32_to_cpu(disk_sb->file_count) != sbi->file_count ||
+		    le64_to_cpu(disk_sb->total_sectors) != sbi->total_sectors) {
+			pr_err("on-disk superblock layout mismatch (file_count=%u/%u total=%llu/%llu)\n",
+			       le32_to_cpu(disk_sb->file_count),
+			       sbi->file_count,
+			       (unsigned long long)le64_to_cpu(disk_sb->total_sectors),
+			       (unsigned long long)sbi->total_sectors);
+			ret = -EINVAL;
+			goto out_free_files;
+		}
+
+		if (sb1_state != SIMPLEFS_SB_VALID ||
+		    sb2_state != SIMPLEFS_SB_VALID) {
 			pr_warn("superblock copy %s is corrupted; repairing\n",
-				sb1_ok ? "secondary" : "primary");
+				sb1_state == SIMPLEFS_SB_VALID ?
+				"secondary" : "primary");
 			ret = simplefs_write_superblocks(sb);
 			if (ret)
 				goto out_free_files;
 		}
 	}
+
+	kfree(valid_disk);
+	valid_disk = NULL;
 
 	root = simplefs_make_root_inode(sb);
 	if (IS_ERR(root)) {
@@ -422,14 +522,16 @@ static int simplefs_fill_super(struct super_block *sb, void *data, int silent)
 		goto out_free_files;
 	}
 
-	pr_info("mounted: %u files of %u sectors each (sb_first=%u sb_second=%u name_max=%u total=%llu)\n",
-		sbi->file_count, sbi->file_size_sectors, sbi->sb_first,
-		sbi->sb_second, sbi->name_max,
+	pr_info("mounted: %u files of %u sectors each (sector_size=%u sb_first=%u sb_second=%u name_max=%u total=%llu)\n",
+		sbi->file_count, sbi->file_size_sectors, sbi->sector_size,
+		sbi->sb_first, sbi->sb_second, sbi->name_max,
 		(unsigned long long)sbi->total_sectors);
 	return 0;
 
 out_free_files:
 	kvfree(sbi->files);
+out_free_disk:
+	kfree(valid_disk);
 out_free_sbi:
 	kfree(sbi);
 	sb->s_fs_info = NULL;
@@ -446,7 +548,7 @@ static int simplefs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	struct simplefs_sb_info *sbi = sb->s_fs_info;
 
 	buf->f_type    = SIMPLEFS_MAGIC;
-	buf->f_bsize   = SIMPLEFS_SECTOR;
+	buf->f_bsize   = sbi->sector_size;
 	buf->f_blocks  = sbi->total_sectors;
 	buf->f_bfree   = 0;
 	buf->f_bavail  = 0;

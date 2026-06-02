@@ -19,7 +19,7 @@ The repository contains:
 | [`user/`](user/)                       | Userspace utilities and `Makefile`                                |
 | [`user/simplefs_cli.c`](user/simplefs_cli.c) | Command-line driver for the four IOCTLs                     |
 | [`user/simplefs_test.c`](user/simplefs_test.c) | Demonstration program: random write + read-back per file  |
-| [`scripts/verify.sh`](scripts/verify.sh) | End-to-end verification script (17 checks)                      |
+| [`scripts/verify.sh`](scripts/verify.sh) | End-to-end verification script                                  |
 | [`Makefile`](Makefile)                 | Top-level build entry point                                       |
 
 The target kernel is **Linux 6.12.x**. The source also compiles on 6.8
@@ -31,7 +31,7 @@ signature; no other compatibility shims are required.
 ## On-disk layout
 
 ```
-sector sb_first         primary superblock          (512-byte sector, CRC32-protected)
+sector sb_first         primary superblock          (logical sector, CRC32-protected)
    ...   file_0000  ...     M sectors
    ...   file_0001  ...     M sectors
    ...                      ...
@@ -61,7 +61,7 @@ table** — the two superblocks are the only on-disk metadata.
 | `sb_first`          | uint   | 0       | < device size     | Sector of the primary superblock.                              |
 | `sb_second`         | uint   | 8       | ≠ `sb_first`      | Sector of the secondary superblock.                            |
 | `name_max`          | uint   | 32      | 8 ≤ value < 256   | Maximum file name length stored in the superblock.             |
-| `file_size_sectors` | uint   | 4       | 1 ≤ value ≤ 1024  | File size in 512-byte sectors (the spec's `M`).                |
+| `file_size_sectors` | uint   | 4       | 1 ≤ value ≤ 1024  | File size in logical sectors (the spec's `M`).                 |
 
 ---
 
@@ -142,7 +142,7 @@ $ sudo mkdir -p /mnt/simplefs
 $ sudo mount -t simplefs "$LOOP" /mnt/simplefs
 $ sudo dmesg | tail -2
 simplefs: registered
-simplefs: mounted: 32766 files of 4 sectors each (sb_first=0 sb_second=8 name_max=32 total=131072)
+simplefs: mounted: 32766 files of 4 sectors each (sector_size=512 sb_first=0 sb_second=8 name_max=32 total=131072)
 ```
 
 ### 4. Inspect the mount
@@ -242,8 +242,8 @@ file_count=32766
 
 After `simplefs_test` every file holds independent random data, so all
 hashes differ. After `zero-all` they collapse to the CRC32 of a buffer
-of `M * 512` zero bytes — which for the canonical CRC32 of all-zero
-input is itself `0x00000000`:
+of `M * sector_size` zero bytes — which for the canonical CRC32 of
+all-zero input is itself `0x00000000`:
 
 ```bash
 $ sudo ./user/simplefs_cli /mnt/simplefs hashes | head -3
@@ -268,8 +268,10 @@ $ sudo head -c 16 /mnt/simplefs/file_0000 | xxd
 ### `erase`
 
 Zeros every file and invalidates both copies of the superblock. The
-filesystem stays mounted (the in-memory layout is unaffected) but the
-next `mount` will trigger a fresh format.
+mounted filesystem is marked erased immediately: further normal
+`read`/`write`, directory iteration, mapping/hash IOCTLs and new mmap
+requests fail until it is unmounted. The next `mount` sees blank
+superblocks and triggers a fresh format.
 
 ```bash
 $ sudo ./user/simplefs_cli /mnt/simplefs erase
@@ -277,8 +279,8 @@ erased filesystem (superblocks invalidated)
 $ sudo umount /mnt/simplefs
 $ sudo mount -t simplefs "$LOOP" /mnt/simplefs
 $ sudo dmesg | tail -2
-simplefs: no valid superblock at sectors 0/8; formatting
-simplefs: mounted: 32766 files of 4 sectors each (sb_first=0 sb_second=8 name_max=32 total=131072)
+simplefs: blank superblocks at sectors 0/8; formatting
+simplefs: mounted: 32766 files of 4 sectors each (sector_size=512 sb_first=0 sb_second=8 name_max=32 total=131072)
 ```
 
 ---
@@ -288,6 +290,10 @@ simplefs: mounted: 32766 files of 4 sectors each (sb_first=0 sb_second=8 name_ma
 Files behave as ordinary regular files; standard utilities work as
 expected. Writes need `sync` (or `fsync` on the file descriptor) before
 the data is observable on the underlying block device.
+
+Shared writable `mmap` is deliberately not supported; this keeps file
+writes serialized through SimpleFS operations and prevents mmap from
+bypassing the `erase` state.
 
 ```bash
 $ echo "Hello SimpleFS" | sudo tee /mnt/simplefs/file_0000 > /dev/null
@@ -318,15 +324,15 @@ secondary magic before mount: 53534653
 $ sudo mount -t simplefs "$LOOP" /mnt/simplefs
 $ sudo dmesg | tail -2
 simplefs: superblock copy primary is corrupted; repairing
-simplefs: mounted: 32766 files of 4 sectors each (sb_first=0 sb_second=8 name_max=32 total=131072)
+simplefs: mounted: 32766 files of 4 sectors each (sector_size=512 sb_first=0 sb_second=8 name_max=32 total=131072)
 $ echo "primary magic after mount: $(sudo xxd -l 4 -s 0 $LOOP | awk '{print $2$3}')"
 primary magic after mount: 53534653
 ```
 
-If both copies are unreadable, the filesystem is reformatted with the
-current module parameters. If a copy is valid but its parameters
-disagree with the module parameters, `mount` refuses to proceed and
-logs the mismatch:
+If both copies are blank, the filesystem is formatted with the current
+module parameters. If both copies are present but fail validation, or if
+a valid copy disagrees with the module parameters, `mount` refuses to
+proceed and logs the problem:
 
 ```bash
 $ sudo dmesg | tail -1
@@ -354,7 +360,7 @@ ALL CHECKS PASSED
 ```
 
 The full log of a representative run is roughly 100 lines and covers
-the following 17 checks: build, `modinfo`, loop device, `insmod`,
+the following 20 checks: build, `modinfo`, loop device, `insmod`,
 `mount` + auto-format, file size, `simplefs_test`, `mapping`,
 `mapping` for a missing name, `hashes` count, `zero-all`, post-zero
 hash collision, primary SB repair, secondary SB repair, `erase`,

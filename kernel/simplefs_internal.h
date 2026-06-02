@@ -3,6 +3,7 @@
 #define _SIMPLEFS_INTERNAL_H
 
 #include <linux/fs.h>
+#include <linux/rwsem.h>
 #include <linux/types.h>
 
 #include "simplefs.h"
@@ -17,15 +18,18 @@ struct simplefs_sb_info {
 	u32 sb_first;
 	u32 sb_second;
 	u32 file_size_sectors;
+	u32 sector_size;
 	u32 name_max;
 	u32 file_count;
 	u64 total_sectors;
+	bool erased;
+	struct rw_semaphore op_sem;
 	struct simplefs_file_info *files;	/* file_count entries */
 };
 
 /* super.c */
 u32  simplefs_compute_crc(const struct simplefs_sb_disk *sb);
-bool simplefs_validate_sb(const struct simplefs_sb_disk *sb);
+bool simplefs_validate_sb(const struct simplefs_sb_disk *sb, u32 sector_size);
 int  simplefs_write_superblocks(struct super_block *sb);
 int  simplefs_zero_all_files(struct super_block *sb);
 int  simplefs_erase_device(struct super_block *sb);

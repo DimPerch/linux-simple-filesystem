@@ -9,8 +9,10 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 
 IMG=/tmp/simplefs_verify.img
+IMG4=/tmp/simplefs_verify_4k.img
 MNT=/mnt/simplefs_verify
 LOOP=""
+LOOP4=""
 PASS=0
 FAIL=0
 FAILED_STEPS=()
@@ -29,7 +31,9 @@ cleanup() {
     rmdir "$MNT" 2>/dev/null
     lsmod | grep -q '^simplefs ' && rmmod simplefs 2>/dev/null
     [[ -n "$LOOP" ]] && losetup -d "$LOOP" 2>/dev/null
+    [[ -n "$LOOP4" ]] && losetup -d "$LOOP4" 2>/dev/null
     rm -f "$IMG"
+    rm -f "$IMG4"
 }
 trap cleanup EXIT
 
@@ -130,7 +134,7 @@ echo "total lines: $lines"
     && ok "hashes_count" || fail "hashes_count"
 
 # ---------------------------------------------------------------- #
-step 10 "ioctl zero-all then verify file_0000 is full of zero bytes"
+step 11 "ioctl zero-all then verify file_0000 is full of zero bytes"
 ./user/simplefs_cli "$MNT" zero-all
 sync
 hex=$(head -c 16 "$MNT/file_0000" | xxd -p)
@@ -139,14 +143,14 @@ echo "first 16 bytes: $hex"
     && ok "zero_all" || fail "zero_all"
 
 # ---------------------------------------------------------------- #
-step 11 "after zero-all, all files share the same crc32 (=crc of zeros)"
+step 12 "after zero-all, all files share the same crc32 (=crc of zeros)"
 uniq_crcs=$(./user/simplefs_cli "$MNT" hashes | tail -n +2 \
             | awk '{print $NF}' | sort -u | wc -l)
 echo "unique crc32 values: $uniq_crcs"
 [[ "$uniq_crcs" -eq 1 ]] && ok "hashes_after_zero" || fail "hashes_after_zero"
 
 # ---------------------------------------------------------------- #
-step 12 "corrupt primary SB on disk, remount, expect repair from secondary"
+step 13 "corrupt primary SB on disk, remount, expect repair from secondary"
 umount "$MNT"
 dd if=/dev/zero of="$LOOP" bs=512 count=1 seek=0 conv=notrunc status=none
 echo -n "primary  magic before mount: "; xxd -l 4 -s 0    "$LOOP" | awk '{print $2$3}'
@@ -158,7 +162,7 @@ mag=$(xxd -l 4 -s 0 "$LOOP" | awk '{print $2$3}')
 [[ "$mag" == "53534653" ]] && ok "repair_primary" || fail "repair_primary"
 
 # ---------------------------------------------------------------- #
-step 13 "corrupt secondary SB on disk, remount, expect repair from primary"
+step 14 "corrupt secondary SB on disk, remount, expect repair from primary"
 umount "$MNT"
 dd if=/dev/zero of="$LOOP" bs=512 count=1 seek=8 conv=notrunc status=none
 mount -t simplefs "$LOOP" "$MNT" 2>&1
@@ -168,8 +172,38 @@ echo "secondary magic after mount: $mag"
 [[ "$mag" == "53534653" ]] && ok "repair_secondary" || fail "repair_secondary"
 
 # ---------------------------------------------------------------- #
-step 14 "ioctl erase: both SBs invalidated, next mount reformats"
+step 15 "corrupt checksummed payload in both SBs, mount must fail without auto-format"
+umount "$MNT"
+printf '\041' | dd of="$LOOP" bs=1 count=1 seek=24 conv=notrunc status=none
+printf '\041' | dd of="$LOOP" bs=1 count=1 seek=$((8 * 512 + 24)) conv=notrunc status=none
+rc=0
+mount -t simplefs "$LOOP" "$MNT" 2>/dev/null || rc=$?
+echo "mount rc: $rc"
+re1=$(xxd -l 4 -s 0    "$LOOP" | awk '{print $2$3}')
+re2=$(xxd -l 4 -s 4096 "$LOOP" | awk '{print $2$3}')
+echo "primary magic after failed mount: $re1"
+echo "secondary magic after failed mount: $re2"
+[[ "$rc" -ne 0 && "$re1" == "53534653" && "$re2" == "53534653" ]] \
+    && ok "both_sb_corrupt" || fail "both_sb_corrupt"
+
+# Re-create a blank filesystem for the remaining destructive tests.
+dd if=/dev/zero of="$LOOP" bs=512 count=1 seek=0 conv=notrunc status=none
+dd if=/dev/zero of="$LOOP" bs=512 count=1 seek=8 conv=notrunc status=none
+mount -t simplefs "$LOOP" "$MNT" 2>&1
+
+# ---------------------------------------------------------------- #
+step 16 "ioctl erase: mounted FS rejects further operations, next mount reformats"
+dmesg_before=$(dmesg | wc -l)
 ./user/simplefs_cli "$MNT" erase
+write_rc=0
+printf x | dd of="$MNT/file_0000" bs=1 count=1 conv=notrunc status=none 2>/dev/null || write_rc=$?
+hash_rc=0
+./user/simplefs_cli "$MNT" hashes >/dev/null 2>&1 || hash_rc=$?
+map_rc=0
+./user/simplefs_cli "$MNT" mapping file_0000 >/dev/null 2>&1 || map_rc=$?
+echo "post-erase write rc: $write_rc"
+echo "post-erase hashes rc: $hash_rc"
+echo "post-erase mapping rc: $map_rc"
 umount "$MNT"
 m1=$(xxd -l 4 -s 0    "$LOOP" | awk '{print $2$3}')
 m2=$(xxd -l 4 -s 4096 "$LOOP" | awk '{print $2$3}')
@@ -181,12 +215,17 @@ re1=$(xxd -l 4 -s 0    "$LOOP" | awk '{print $2$3}')
 re2=$(xxd -l 4 -s 4096 "$LOOP" | awk '{print $2$3}')
 echo "primary after remount: $re1"
 echo "secondary after remount: $re2"
-[[ "$m1" == "00000000" && "$m2" == "00000000" \
-   && "$re1" == "53534653" && "$re2" == "53534653" ]] \
+new_warnings=$(dmesg | tail -n +$((dmesg_before + 1)) \
+               | grep -E 'WARNING: CPU:|sync_filesystem|__writeback_inodes_sb_nr' || true)
+[[ -n "$new_warnings" ]] && echo "$new_warnings"
+[[ "$write_rc" -ne 0 && "$hash_rc" -ne 0 && "$map_rc" -ne 0 \
+   && "$m1" == "00000000" && "$m2" == "00000000" \
+   && "$re1" == "53534653" && "$re2" == "53534653" \
+   && -z "$new_warnings" ]] \
     && ok "erase" || fail "erase"
 
 # ---------------------------------------------------------------- #
-step 15 "param validation: sb_first==sb_second must be rejected"
+step 17 "param validation: sb_first==sb_second must be rejected"
 umount "$MNT"
 rmmod simplefs
 insmod kernel/simplefs.ko device="$LOOP" sb_first=0 sb_second=0 \
@@ -199,7 +238,27 @@ echo "mount rc: $rc"
 rmmod simplefs
 
 # ---------------------------------------------------------------- #
-step 16 "param validation: changing name_max on already-formatted FS must fail"
+step 18 "name_max too small for generated names must be rejected"
+dd if=/dev/zero of="$LOOP" bs=512 count=1 seek=0 conv=notrunc status=none
+dd if=/dev/zero of="$LOOP" bs=512 count=1 seek=8 conv=notrunc status=none
+insmod kernel/simplefs.ko device="$LOOP" sb_first=0 sb_second=8 \
+       name_max=8 file_size_sectors=4 2>&1
+rc=0
+mount -t simplefs "$LOOP" "$MNT" 2>/dev/null || rc=$?
+echo "mount rc: $rc"
+[[ "$rc" -ne 0 ]] && ok "name_max_truncation" || fail "name_max_truncation"
+mountpoint -q "$MNT" && umount "$MNT"
+rmmod simplefs
+
+# Reformat with the normal name_max so the mismatch test has a valid image.
+insmod kernel/simplefs.ko device="$LOOP" sb_first=0 sb_second=8 \
+       name_max=32 file_size_sectors=4 2>&1
+mount -t simplefs "$LOOP" "$MNT" 2>&1
+umount "$MNT"
+rmmod simplefs
+
+# ---------------------------------------------------------------- #
+step 19 "param validation: changing name_max on already-formatted FS must fail"
 # Show what's on disk first so we know the previous run left a valid SB.
 echo -n "on-disk magic   (sec 0): "; xxd -l  4 -s 0    "$LOOP" | awk '{print $2$3}'
 echo -n "on-disk name_max(sec 0): "; xxd -l  4 -s 24   "$LOOP" | awk '{print $2}'
@@ -215,6 +274,39 @@ echo "mount rc: $rc"
 [[ "$rc" -ne 0 ]] && ok "param_mismatch" || fail "param_mismatch"
 mountpoint -q "$MNT" && umount "$MNT"
 rmmod simplefs
+
+# ---------------------------------------------------------------- #
+step 20 "logical sector size 4096 is supported when loopdev allows it"
+truncate -s 4M "$IMG4"
+if LOOP4=$(losetup --sector-size 4096 -f --show "$IMG4" 2>/dev/null); then
+    echo "LOOP4=$LOOP4"
+    sec=$(blockdev --getss "$LOOP4")
+    echo "logical sector size: $sec"
+    insmod kernel/simplefs.ko device="$LOOP4" sb_first=0 sb_second=8 \
+           name_max=32 file_size_sectors=4 2>&1
+    rc=0
+    mount -t simplefs "$LOOP4" "$MNT" 2>&1 || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+        count4=$(ls "$MNT" | wc -l)
+        size4=$(stat -c '%s' "$MNT/file_0000")
+        map4=$(./user/simplefs_cli "$MNT" mapping file_0000)
+        echo "file count: $count4"
+        echo "file_0000 size: $size4"
+        echo "$map4"
+        [[ "$sec" -eq 4096 && "$count4" -gt 0 && "$size4" -eq 16384 \
+           && "$map4" == *"size=16384 bytes"* ]] \
+            && ok "sector_4096" || fail "sector_4096"
+        umount "$MNT"
+    else
+        fail "sector_4096_mount"
+    fi
+    rmmod simplefs
+    losetup -d "$LOOP4"
+    LOOP4=""
+else
+    echo "losetup --sector-size 4096 is not supported; skipping"
+    ok "sector_4096_skipped"
+fi
 
 # ---------------------------------------------------------------- #
 echo

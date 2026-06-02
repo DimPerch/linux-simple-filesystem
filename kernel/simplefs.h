@@ -53,7 +53,7 @@ struct simplefs_mapping {
 	char  name[SIMPLEFS_NAME_MAX_CAP];	/* in  */
 	__u64 start_sector;			/* out */
 	__u32 nsectors;				/* out */
-	__u32 _pad;
+	__u32 sector_size;			/* out */
 };
 
 #define SIMPLEFS_IOC_MAGIC	'S'
